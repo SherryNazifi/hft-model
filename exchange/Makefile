@@ -1,6 +1,7 @@
 # C++ exchange box + reference CPU contestant.
 #   make            build everything into build/
 #   make test       matching-engine unit tests
+#   make test-quote trader quote logic == penny kernel on exported INTC book states (needs Python + data)
 #   make verify     replay a LOBSTER day with no contestants and compare against LOBSTER's own book
 #   make bench      matching-engine throughput / per-message latency
 #   make race       exchange + two CPU contestants (one handicapped) on localhost
@@ -32,6 +33,9 @@ $(B)/%: src/%.cpp $(HDRS) | $(B)
 $(B)/test_book: tests/test_book.cpp $(HDRS) | $(B)
 	$(CXX) $(CXXFLAGS) $(INC) -o $@ $< $(LDFLAGS)
 
+$(B)/test_trader_quote: tests/test_trader_quote.cpp $(HDRS) | $(B)
+	$(CXX) $(CXXFLAGS) $(INC) -o $@ $<
+
 $(B)/udp_pingpong: tools/udp_pingpong.cpp $(HDRS) | $(B)
 	$(CXX) $(CXXFLAGS) $(INC) -o $@ $< $(LDFLAGS)
 
@@ -40,6 +44,15 @@ $(B):
 
 test: $(B)/test_book
 	./$(B)/test_book
+
+# vectors come from bench/export_kernel_vectors.py (same INTC test-window states as kernel_bench)
+PY ?= .venv/bin/python   # run from the repo root
+QUOTE_VEC ?= ../output/kernel_vectors/INTC
+$(QUOTE_VEC)/penny.bin:
+	cd .. && $(PY) bench/export_kernel_vectors.py --data data/lobster --ticker INTC
+
+test-quote: $(B)/test_trader_quote $(QUOTE_VEC)/penny.bin
+	./$(B)/test_trader_quote $(QUOTE_VEC)
 
 verify: $(B)/exchange
 	./$(B)/exchange verify --messages $(MSG)
@@ -58,4 +71,4 @@ linux:
 clean:
 	rm -rf build build-linux
 
-.PHONY: all test verify bench race clean
+.PHONY: all test test-quote verify bench race clean

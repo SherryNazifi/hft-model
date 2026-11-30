@@ -46,6 +46,7 @@
 #include <string>
 
 #include "net.hpp"
+#include "penny_quote.hpp"
 #include "proto.hpp"
 #include "util.hpp"
 
@@ -62,8 +63,8 @@ struct Config {
     std::string name = "cpu", host = "127.0.0.1";
     uint16_t port = 9000;
     uint64_t delay_ns = 0;
-    uint32_t qty = 100, keep_ticks = 1;
-    int64_t max_pos = 500;
+    uint32_t qty = penny::kDefaultQty, keep_ticks = 1;
+    int64_t max_pos = penny::kDefaultMaxPos;
     double duration = 70;
     int core = -1, rt = 0, busy_poll = 0;
     bool mlock = false, kernel_ts = false, no_mm = false;
@@ -238,15 +239,8 @@ private:
     // Returns true if orders were sent for this update.
     bool on_tob(const Tob& t) {
         if (t.bid == NO_PRICE || t.ask == NO_PRICE || t.ask <= t.bid) return false;
-        const uint32_t spread = t.ask - t.bid;
-        uint32_t db = t.bid, da = t.ask;
-        if (spread >= 3) { db = t.bid + 1; da = t.ask - 1; }
-        else if (spread == 2) {
-            const bool buy_side = position_ < 0 || (position_ == 0 && t.bid_qty >= t.ask_qty);
-            if (buy_side) db = t.bid + 1; else da = t.ask - 1;
-        }
-        if (position_ + int64_t(c_.qty) > c_.max_pos) db = 0;
-        if (position_ - int64_t(c_.qty) < -c_.max_pos) da = 0;
+        const penny::Desired d = penny::penny_desired(t.bid, t.ask, t.bid_qty, t.ask_qty, position_, c_.qty, c_.max_pos);
+        uint32_t db = d.bid, da = d.ask;
         if (c_.flow_window_ms > 0) {                 // order-flow defence: pull the side the run will hit
             flow_.expire(t.exch_ts);
             const int net = flow_.net();
