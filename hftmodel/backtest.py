@@ -256,8 +256,12 @@ def _run(ts, typ, size, price, dirn, ask_px, ask_sz, bid_px, bid_sz, tick,
         inv_lots = int(round(position / qty))
         qb, qa = kernel(t, bb // tick, ba // tick, bid_sz[i, 0], ask_sz[i, 0], inv_lots,
                         np.sqrt(var), fp, ip, lut_f, lut_i)
-        # external signal known at this row (e.g. SPY just moved): -1 pulls the bid, +1 the ask
-        if ext[i] < 0:
+        # external signal known at this row (e.g. SPY just moved): -1 pulls the bid, +1 the ask,
+        # 2 pulls both (two defensive signals disagree; see hftmodel/combined.py)
+        if ext[i] == 2:
+            qb = -1
+            qa = -1
+        elif ext[i] < 0:
             qb = -1
         elif ext[i] > 0:
             qa = -1
