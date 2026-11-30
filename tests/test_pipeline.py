@@ -122,3 +122,29 @@ def test_first_in_queue_mode_never_joins_a_queue(day):
     r2 = bt.run(day, strategy.penny_quote, p.fp(), lut_f=np.full((2, 2), 0.5),
                 cfg=bt.BacktestConfig(feed_latency_ns=0, order_latency_ns=0))
     assert np.mean(r2.fills["ahead0"] == 0) < 0.9   # joining queues puts us behind others
+
+
+def test_queue_model_default_is_power(day):
+    p = strategy.ASParams(gamma=0.02, k=2.5, sigma=1.0, tau=10)
+    flat = np.full((2, 2), 0.5)
+    r0 = bt.run(day, strategy.as_cst_quote, p.fp(), lut_f=flat)
+    r1 = bt.run(day, strategy.as_cst_quote, p.fp(), lut_f=flat, cfg=bt.BacktestConfig(queue_model="power"))
+    assert np.array_equal(r0.fills["t"], r1.fills["t"]) and r0.final_cash == r1.final_cash
+    with pytest.raises(ValueError):
+        bt.run(day, strategy.as_cst_quote, p.fp(), lut_f=flat, cfg=bt.BacktestConfig(queue_model="middle"))
+
+
+def test_queue_model_cancel_fraction(day):
+    # share of a cancel at our price taken from the queue ahead (a = ahead, b = behind)
+    f = bt._cancel_ahead_frac
+    for a, b in [(100.0, 300.0), (300.0, 100.0), (50.0, 0.0)]:
+        assert f(a, b, 3.0, 1) == 1.0 and f(a, b, 3.0, 2) == 0.0
+        assert 0.0 < f(a, b, 3.0, 0) <= 1.0
+        assert f(a, b, 3.0, 0) == bt._prob_ahead(a, b, 3.0)
+    assert f(0.0, 100.0, 3.0, 1) == 0.0            # nothing ahead: nothing to advance past
+    # the bounds really change the simulation (fills are path dependent, so no ordering is asserted)
+    p = strategy.ASParams(gamma=0.02, k=2.5, sigma=1.0, tau=10)
+    flat = np.full((2, 2), 0.5)
+    n = {m: len(bt.run(day, strategy.as_cst_quote, p.fp(), lut_f=flat,
+                       cfg=bt.BacktestConfig(queue_model=m)).fills["t"]) for m in ("first", "power", "last")}
+    assert len(set(n.values())) == 3

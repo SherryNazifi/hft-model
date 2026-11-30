@@ -12,7 +12,10 @@ Simulation model
   The queue ahead shrinks by visible executions at that price and by cancellations,
   of which a fraction f = a^n / (a^n + b^n) is assumed to come from ahead of us
   (a = qty ahead, b = qty behind; the power "probabilistic queue model" also used
-  by hftbacktest). We are filled by the part of an execution that exceeds the
+  by hftbacktest). ``queue_model`` swaps this for two bounds: "first" (every cancel
+  at our price comes from ahead of us, f = 1) and "last" (every cancel comes from
+  behind us, f = 0; only executions advance us, like hftbacktest's
+  RiskAdverseQueueModel). We are filled by the part of an execution that exceeds the
   queue ahead.
 * Trade-through: an execution or a new opposite limit order at a price better
   than ours fills our remaining quantity.
@@ -39,6 +42,8 @@ class BacktestConfig:
     keep_behind_ticks: int = 0        # keep a resting order up to this many ticks *behind* the desired
                                       # price (retains queue priority); more aggressive -> always replace
     queue_power: float = 3.0          # n in the probabilistic queue model
+    queue_model: str = "power"        # share of cancels at our price that come from ahead of us:
+                                      # "power" a^n/(a^n+b^n), "first" all (optimistic), "last" none (pessimistic)
     maker_fee: float = 0.0            # $ per share; negative = rebate
     record_interval_ns: int = 1_000_000_000
     sigma_halflife_s: float = 300.0   # EWMA half-life for the online sigma estimate
@@ -63,10 +68,22 @@ def _prob_ahead(a, b, n):
     return an / (an + b ** n)
 
 
+QUEUE_MODELS = {"power": 0, "first": 1, "last": 2}
+
+
+@njit(cache=True)
+def _cancel_ahead_frac(a, b, n, qmode):
+    if qmode == 1:
+        return 1.0 if a > 0.0 else 0.0
+    if qmode == 2:
+        return 0.0
+    return _prob_ahead(a, b, n)
+
+
 @njit(cache=True)
 def _run(ts, typ, size, price, dirn, ask_px, ask_sz, bid_px, bid_sz, tick,
          kernel, fp, ip, lut_f, lut_i,
-         qty, feed_lat, order_lat, min_requote, keep_behind, join_q, qpow, fee,
+         qty, feed_lat, order_lat, min_requote, keep_behind, join_q, qpow, qmode, fee,
          rec_interval, sigma_alpha, sigma0, ext):
     n = ts.shape[0]
     # live orders
@@ -210,11 +227,11 @@ def _run(ts, typ, size, price, dirn, ask_px, ask_sz, bid_px, bid_sz, tick,
         elif ty == 2 or ty == 3:
             if dr == 1 and b_live and p == b_px:
                 lvl = float(_qty_at(bid_px[pb], bid_sz[pb], p))
-                f = _prob_ahead(b_ahead, lvl - b_ahead, qpow)
+                f = _cancel_ahead_frac(b_ahead, lvl - b_ahead, qpow, qmode)
                 b_ahead = max(b_ahead - sz * f, 0.0)
             elif dr == -1 and a_live and p == a_px:
                 lvl = float(_qty_at(ask_px[pb], ask_sz[pb], p))
-                f = _prob_ahead(a_ahead, lvl - a_ahead, qpow)
+                f = _cancel_ahead_frac(a_ahead, lvl - a_ahead, qpow, qmode)
                 a_ahead = max(a_ahead - sz * f, 0.0)
         elif ty == 1:
             # an incoming limit order that would be marketable against our quote
@@ -336,6 +353,8 @@ def run(day: LobsterDay, kernel, fp: np.ndarray, ip: np.ndarray | None = None,
     message type 0 are signal-only rows that carry the previous book and trigger no fills.
     """
     cfg = cfg or BacktestConfig()
+    if cfg.queue_model not in QUEUE_MODELS:
+        raise ValueError(f"queue_model must be one of {sorted(QUEUE_MODELS)}, got {cfg.queue_model!r}")
     ext = np.zeros(len(day), np.int8) if ext is None else ext.astype(np.int8)
     ip = np.zeros(1, np.int64) if ip is None else ip
     lut_f = np.full((2, 2), 0.5) if lut_f is None else lut_f
@@ -345,7 +364,7 @@ def run(day: LobsterDay, kernel, fp: np.ndarray, ip: np.ndarray | None = None,
                day.ask_px, day.ask_sz, day.bid_px, day.bid_sz, day.tick,
                kernel, fp.astype(np.float64), ip.astype(np.int64), lut_f.astype(np.float64), lut_i.astype(np.int64),
                cfg.order_qty, cfg.feed_latency_ns, cfg.order_latency_ns, cfg.min_requote_ns, cfg.keep_behind_ticks, cfg.join_queue,
-               cfg.queue_power, cfg.maker_fee, cfg.record_interval_ns, alpha, cfg.sigma0, ext)
+               cfg.queue_power, QUEUE_MODELS[cfg.queue_model], cfg.maker_fee, cfg.record_interval_ns, alpha, cfg.sigma0, ext)
     stats = out[0]
     fills = dict(zip(["t", "side", "px", "qty", "mid", "reason", "ahead0", "age_ns", "bq", "aq", "spread"], out[1:12]))
     recs = dict(zip(["t", "mid", "pos", "cash", "bid", "ask", "sigma"], out[12:19]))
