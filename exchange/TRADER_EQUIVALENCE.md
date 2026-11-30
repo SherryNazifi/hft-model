@@ -25,6 +25,7 @@ the flow defence and the network path are not tested. See the differences below.
 cd exchange
 make test-quote                                  # exports INTC vectors first if they are missing
 make test-quote QUOTE_VEC=../output/kernel_vectors/MSFT    # after exporting MSFT
+make test-quote QUOTE_VEC=../output/kernel_vectors/AAPL    # covers spreads of 3+ ticks
 ```
 
 The test needs the Python environment and the LOBSTER data, so it is separate from `make test`, which also
@@ -36,12 +37,13 @@ runs in the Docker Linux build.
 |---|---|---|---|---|
 | INTC | 230,418 | 184,327 / 46,091 / 0 | 70,983 | **0** |
 | MSFT | 260,436 | 203,142 / 57,294 / 0 | 80,237 | **0** |
+| AAPL | 171,018 | 1,142 / 2,347 / 167,529 | 52,510 | **0** |
 
 The trader's quote decision equals the penny kernel on every state.
 
-**Gap:** neither test window has a spread of 3 ticks or more, so the "improve both sides" branch is not
-exercised. The code for that branch is the same in both, but this test does not prove it. A wide-spread
-name such as AAPL would cover it.
+**Spreads of 3+ ticks:** INTC and MSFT never have one in the test window. AAPL, a wide-spread name, covers
+that branch with 167,529 states and 0 mismatches. So every branch of the decision is tested: spread 1,
+spread 2 and spread 3+, each with the inventory limit on both sides.
 
 ## Known differences between the live trader and the backtest
 
