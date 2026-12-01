@@ -4,6 +4,7 @@
 //          [--duration 70] [--keep-ticks 1]
 //          [--core N] [--rt PRIO] [--mlock] [--busy-poll US] [--kernel-ts]     (latency tuning)
 //          [--no-mm]   only race for stale quotes, no market making
+//          [--flow-window-ms W --flow-net M [--speed S]]   order-flow defence (off by default)
 //
 // Stale-quote race (Flash 0x12): the moment one arrives, an IOC on the opposite side at the stale
 // price is sent, before anything else in the same batch is processed.
@@ -18,6 +19,11 @@
 // A resting order is kept while it is at the desired price, already at the best price, or at most
 // --keep-ticks (default 1) behind a better price someone else just posted; otherwise it is
 // cancelled. Inventory beyond +/- max-pos shares stops quoting that side.
+//
+// Order-flow defence (hftmodel/combined.py, "penny + flow"): the exchange sends a Trade print (0x13)
+// for every historical event with executions. The trader keeps the net count of buyer- minus
+// seller-initiated market orders over the trailing W ms of REPLAY time (exchange clock * --speed).
+// If net >= M it pulls its ask (a buying run is about to lift it); if net <= -M it pulls its bid.
 //
 // Hot path (one busy-polling thread, no allocation, no locks):
 //   recv_batch(one socket: market data + exec reports) -> newest Tob -> decide -> ONE send_batch
@@ -61,6 +67,33 @@ struct Config {
     double duration = 70;
     int core = -1, rt = 0, busy_poll = 0;
     bool mlock = false, kernel_ts = false, no_mm = false;
+    double flow_window_ms = 0;   // 0 = order-flow defence off
+    int flow_net = 2;
+    double speed = 1.0;          // exchange replay speed: W ms of history = W / speed ms of exchange clock
+};
+
+// Net market-order count over a sliding time window. Fixed ring, no allocation; O(1) amortised.
+class FlowWindow {
+public:
+    void set_window_ns(uint64_t w) { w_ = w; }
+    void add(uint64_t ts, int sign) {
+        expire(ts);
+        if (n_ == CAP) { net_ -= sign_[head_]; head_ = (head_ + 1) & (CAP - 1); --n_; }   // overflow: drop oldest
+        const uint32_t i = (head_ + n_) & (CAP - 1);
+        ts_[i] = ts; sign_[i] = int8_t(sign); ++n_;
+        net_ += sign;
+    }
+    void expire(uint64_t now) {
+        while (n_ && ts_[head_] + w_ <= now) { net_ -= sign_[head_]; head_ = (head_ + 1) & (CAP - 1); --n_; }
+    }
+    int net() const { return net_; }
+private:
+    static constexpr uint32_t CAP = 4096;
+    uint64_t ts_[CAP] = {};
+    int8_t sign_[CAP] = {};
+    uint32_t head_ = 0, n_ = 0;
+    int net_ = 0;
+    uint64_t w_ = 0;
 };
 
 class Trader {
@@ -73,6 +106,7 @@ public:
         if (c.kernel_ts) {
             if (!net::enable_rx_timestamps(fd_)) std::fprintf(stderr, "%s: kernel timestamps unavailable\n", c.name.c_str());
         }
+        flow_.set_window_ns(uint64_t(c.flow_window_ms * 1e6 / (c.speed > 0 ? c.speed : 1.0)));
     }
 
     bool login(double timeout_s = 60.0) {
@@ -121,6 +155,14 @@ public:
                         snipe(f, buf_[i].kernel_ts ? buf_[i].kernel_ts : t_user);
                         continue;
                     }
+                    if (type == MSG_TRADE) {
+                        Trade tr;
+                        std::memcpy(&tr, buf_[i].buf, sizeof(tr));
+                        if (tr.buys) flow_.add(tr.exch_ts, +1);
+                        if (tr.sells) flow_.add(tr.exch_ts, -1);
+                        ++trades_;
+                        continue;
+                    }
                     if (type >= MSG_ACK) {
                         ExecReport r;
                         std::memcpy(&r, buf_[i].buf, sizeof(r));
@@ -159,6 +201,10 @@ private:
         std::printf("%s: md %llu, orders %llu, cancels %llu, fills %llu, position %+lld\n", c_.name.c_str(),
                     (unsigned long long)md_count_, (unsigned long long)orders_, (unsigned long long)cancels_,
                     (unsigned long long)fills_, (long long)position_);
+        if (c_.flow_window_ms > 0)
+            std::printf("%s: flow defence %g ms / net %d: trade prints %llu, decisions pulling bid %llu, ask %llu\n",
+                        c_.name.c_str(), c_.flow_window_ms, c_.flow_net, (unsigned long long)trades_,
+                        (unsigned long long)pulls_bid_, (unsigned long long)pulls_ask_);
         std::printf("%s: tick-to-trade in process (%s -> orders handed to kernel): p50 %s p99 %s p99.9 %s max %s (n=%llu)\n",
                     c_.name.c_str(), k2u_.count() ? "kernel rx timestamp" : "user rx", f(t2t_, 50).c_str(), f(t2t_, 99).c_str(),
                     f(t2t_, 99.9).c_str(), util::fmt_ns(double(t2t_.max())).c_str(), (unsigned long long)t2t_.count());
@@ -201,6 +247,12 @@ private:
         }
         if (position_ + int64_t(c_.qty) > c_.max_pos) db = 0;
         if (position_ - int64_t(c_.qty) < -c_.max_pos) da = 0;
+        if (c_.flow_window_ms > 0) {                 // order-flow defence: pull the side the run will hit
+            flow_.expire(t.exch_ts);
+            const int net = flow_.net();
+            if (net >= c_.flow_net && da) { da = 0; ++pulls_ask_; }
+            if (net <= -c_.flow_net && db) { db = 0; ++pulls_bid_; }
+        }
         // decide first, then the (optionally delayed) send, so the delay models a slow path
         n_out_ = 0;
         plan(bid_, SIDE_BUY, db, t.bid, t.seq);
@@ -277,6 +329,8 @@ private:
     int64_t position_ = 0;
     uint64_t md_count_ = 0, orders_ = 0, cancels_ = 0, fills_ = 0, snipes_ = 0;
     util::Histogram t2t_, k2u_, send_cost_, md_oneway_, snipe_t2t_;
+    FlowWindow flow_;
+    uint64_t trades_ = 0, pulls_bid_ = 0, pulls_ask_ = 0;
 };
 
 static_assert(offsetof(NewOrder, client_ts) == 24 && offsetof(Cancel, client_ts) == 24, "client_ts offset");
@@ -303,6 +357,9 @@ int main(int argc, char** argv) {
         else if (k == "--busy-poll") c.busy_poll = std::atoi(v().c_str());
         else if (k == "--kernel-ts") c.kernel_ts = true;
         else if (k == "--no-mm") c.no_mm = true;
+        else if (k == "--flow-window-ms") c.flow_window_ms = std::atof(v().c_str());
+        else if (k == "--flow-net") c.flow_net = std::atoi(v().c_str());
+        else if (k == "--speed") c.speed = std::atof(v().c_str());
         else { std::fprintf(stderr, "unknown option %s\n", k.c_str()); return 2; }
     }
     try {

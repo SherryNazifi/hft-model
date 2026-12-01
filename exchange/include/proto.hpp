@@ -38,6 +38,7 @@ constexpr uint16_t MSG_CANCEL = 0x03;
 constexpr uint16_t MSG_TOB = 0x10;             // top of book changed by market (historical) flow
 constexpr uint16_t MSG_TOB_CONTESTANT = 0x11;  // same layout; changed by a contestant's order or cancel
 constexpr uint16_t MSG_FLASH = 0x12;           // stale-quote race: a mispriced order, first IOC to hit it wins
+constexpr uint16_t MSG_TRADE = 0x13;           // market-flow trade print: market orders in one historical event
 constexpr uint16_t MSG_ACK = 0x81;
 constexpr uint16_t MSG_REJECT = 0x82;
 constexpr uint16_t MSG_FILL = 0x83;
@@ -111,6 +112,21 @@ struct Flash {            // 32 bytes
     uint8_t pad[3];
 };
 
+// Trade print for the order-flow defence. Sent once per historical event (LOBSTER messages sharing
+// a timestamp) that contained executions, BEFORE the Tob that event produces, so a contestant's
+// flow state is current when it decides on that Tob. One market order per aggressor side per event,
+// matching hftmodel.calibration.market_orders on a single timestamp.
+struct Trade {            // 32 bytes
+    uint16_t type;        // MSG_TRADE
+    uint16_t len;
+    uint32_t seq;         // sequence number of the latest Tob already sent (the next Tob is seq + 1)
+    uint64_t exch_ts;     // exchange clock, ns (same clock as Tob.exch_ts: window arithmetic uses it)
+    uint64_t hist_ts;     // LOBSTER time of the event, ns after midnight (logging only)
+    uint8_t buys;         // buyer-initiated market orders in this event (0 or 1)
+    uint8_t sells;        // seller-initiated market orders in this event (0 or 1)
+    uint8_t pad[6];
+};
+
 struct ExecReport {       // 32 bytes
     uint16_t type;        // MSG_ACK / REJECT / FILL / CANCELLED / HELLO_ACK
     uint16_t len;
@@ -129,6 +145,7 @@ static_assert(sizeof(Cancel) == 32, "Cancel must be 32 bytes");
 static_assert(sizeof(Tob) == 32, "Tob must be 32 bytes");
 static_assert(sizeof(ExecReport) == 32, "ExecReport must be 32 bytes");
 static_assert(sizeof(Flash) == 32, "Flash must be 32 bytes");
+static_assert(sizeof(Trade) == 32, "Trade must be 32 bytes");
 constexpr size_t MSG_SIZE = 32;
 
 }  // namespace proto

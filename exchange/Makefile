@@ -20,7 +20,11 @@ B ?= build
 HDRS := $(wildcard include/*.hpp)
 MSG ?= ../data/lobster/INTC_2012-06-21_34200000_57600000_message_10.csv
 
-all: $(B)/exchange $(B)/trader $(B)/test_book $(B)/udp_pingpong
+all: $(B)/exchange $(B)/trader $(B)/test_book $(B)/udp_pingpong $(B)/kernel_bench
+
+# quote kernels vs numba: no FMA contraction, so double results match numba bit for bit
+$(B)/kernel_bench: tools/kernel_bench.cpp | $(B)
+	$(CXX) $(CXXFLAGS) -ffp-contract=off -o $@ $<
 
 $(B)/%: src/%.cpp $(HDRS) | $(B)
 	$(CXX) $(CXXFLAGS) $(INC) -o $@ $< $(LDFLAGS)

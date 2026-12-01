@@ -371,10 +371,16 @@ public:
                     const uint64_t ts = msgs_[next].ts_ns;
                     hist_now_ = ts;
                     int cap = 64;
+                    uint8_t buys = 0, sells = 0;
                     while (next < msgs_.size() && msgs_[next].ts_ns == ts && cap-- > 0) {
-                        if (msgs_[next].type != 7) rp_.apply(msgs_[next], targets_.empty() ? nullptr : &targets_[next]);
+                        const auto& m = msgs_[next];
+                        if (m.type == 4 || m.type == 5) {      // execution: resting sell hit = buyer-initiated
+                            if (m.dir == -1) buys = 1; else sells = 1;
+                        }
+                        if (m.type != 7) rp_.apply(m, targets_.empty() ? nullptr : &targets_[next]);
                         ++next;
                     }
+                    if (buys | sells) publish_trade(ts, buys, sells);   // before the Tob it explains
                     publish_if_changed();
                     settle_markouts();
                 }
@@ -650,6 +656,17 @@ private:
         const size_t n = contestants_.size();
         const uint64_t r = type == MSG_TOB ? rot_++ : rot_;
         for (size_t k = 0; k < n; ++k) send_tob(contestants_[(r + k) % n], t, true);
+    }
+
+    // Market-flow trade print (feeds the contestants' order-flow defence). Same rotation as the
+    // market Tob that follows it, so neither contestant systematically learns of flow first.
+    void publish_trade(uint64_t hist_ts, uint8_t buys, uint8_t sells) {
+        Trade tr{MSG_TRADE, uint16_t(MSG_SIZE), seq_, util::now_ns(), hist_ts, buys, sells, {}};
+        const size_t n = contestants_.size();
+        for (size_t k = 0; k < n; ++k) {
+            const Contestant& c = contestants_[(rot_ + k) % n];
+            ::sendto(fd_, &tr, sizeof(tr), 0, reinterpret_cast<const sockaddr*>(&c.md), sizeof(c.md));
+        }
     }
 
     void send_tob(Contestant& c, const Tob& t, bool record) {
